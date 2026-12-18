@@ -3,6 +3,12 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
+### Changed
+- Session lookups in role filter values (`{user.*}`, `{role.*}`, `{app.*}`, `{session.*}` and `{df.*}`) are each compared as one value, as resolved, also in `IN` and `NOT IN` lists. With `CONTAINS`, `STARTS WITH`, `ENDS WITH` and `LIKE`, their text is matched as written (`%` and `_` in it match only themselves). Lookup keys (global, app, role and user) are put into the filter text and can hold a list of values. A request's `params` fill in its own `filter` only. Use `{user.id}` for ownership filters; see the README.
+- Role filter fields are fields of the table. Lookup keys can name a field; session lookups are used in values only, and a field written as a session lookup returns 400.
+- The `filter`, `order` and `group` options are strings, and `fields` is a string or an array of field names; other values return 400 before any record changes.
+- Updates and deletes by filter need a filter with a condition; a filter that has none after its lookups are resolved (for example a blank one) returns 400.
+- `id_field` names a field of the table's records (the alias, where one is set); other names return 400, and an `id_field` with only empty entries uses the primary key. Records of tables with an aliased primary key can be read, updated and deleted by id, and the results key the id by the alias.
 
 ## [1.5.2] - 2026-11-18
 ### Changed
