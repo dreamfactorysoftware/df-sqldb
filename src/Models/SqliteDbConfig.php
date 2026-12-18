@@ -1,7 +1,9 @@
 <?php
 namespace DreamFactory\Core\SqlDb\Models;
 
+use DreamFactory\Core\Database\Connectors\SQLiteConnector;
 use DreamFactory\Core\Exceptions\BadRequestException;
+use DreamFactory\Core\SqlDb\Services\SqliteDb;
 
 /**
  * SqliteDbConfig
@@ -14,9 +16,14 @@ class SqliteDbConfig extends BaseSqlDbConfig
     public function validate($data, $throwException = true)
     {
         $connection = $this->getAttribute('connection');
-        if (empty(array_get($connection, 'database'))) {
+        if (empty($database = array_get($connection, 'database'))) {
             throw new BadRequestException("Database connection information must contain at least database name.");
         }
+        // a lookup in the name is resolved when the service connects, and checked there
+        if (is_string($database) && !str_contains($database, '{')) {
+            SQLiteConnector::checkLocation($database);
+        }
+        SqliteDb::checkStatements($this->getAttribute('statements'));
 
         return parent::validate($data, $throwException);
     }

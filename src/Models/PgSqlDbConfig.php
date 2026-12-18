@@ -1,12 +1,24 @@
 <?php
 namespace DreamFactory\Core\SqlDb\Models;
 
+use DreamFactory\Core\SqlDb\Services\PostgreSqlDb;
+
 /**
  * PgSqlDbConfig
  *
  */
 class PgSqlDbConfig extends SqlDbConfig
 {
+    /**
+     * {@inheritdoc}
+     */
+    public function validate($data, $throwException = true)
+    {
+        PostgreSqlDb::checkConnectionValues((array)$this->getAttribute('connection'), true);
+
+        return parent::validate($data, $throwException);
+    }
+
     public static function getDriverName()
     {
         return 'pgsql';

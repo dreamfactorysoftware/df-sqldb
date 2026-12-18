@@ -3,6 +3,9 @@ All notable changes to this project will be documented in this file.
 This project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
+### Changed
+- With `DF_SCRIPTING_DISABLE=all`, SQLite services use database files in the SQLite storage folder only, and connection statements with `ATTACH` or `VACUUM INTO` are refused (503).
+- With `DF_SCRIPTING_DISABLE=all`, PostgreSQL and AlloyDB connection values with characters that separate connection string settings are refused (503), and so are the MySQL driver options `PDO::MYSQL_ATTR_LOCAL_INFILE` and `PDO::MYSQL_ATTR_LOCAL_INFILE_DIRECTORY`.
 
 ## [1.5.2] - 2026-11-18
 ### Changed
