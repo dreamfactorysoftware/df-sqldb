@@ -2,6 +2,7 @@
 namespace DreamFactory\Core\SqlDb\Models;
 
 use DreamFactory\Core\Exceptions\BadRequestException;
+use DreamFactory\Core\SqlDb\Services\SqlDb;
 
 /**
  * SqlDbConfig
@@ -84,6 +85,7 @@ class SqlDbConfig extends BaseSqlDbConfig
         if (empty(array_get($connection, 'host')) || empty(array_get($connection, 'database'))) {
             throw new BadRequestException("Database connection information must contain at least host and database name.");
         }
+        SqlDb::checkOptions(static::getDriverName(), $this->getAttribute('options'));
 
         return parent::validate($data, $throwException);
     }

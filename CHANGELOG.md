@@ -9,6 +9,8 @@ This project adheres to [Semantic Versioning](http://semver.org/).
 - The `filter`, `order` and `group` options are strings, and `fields` is a string or an array of field names; other values return 400 before any record changes.
 - Updates and deletes by filter need a filter with a condition; a filter that has none after its lookups are resolved (for example a blank one) returns 400.
 - `id_field` names a field of the table's records (the alias, where one is set); other names return 400, and an `id_field` with only empty entries uses the primary key. Records of tables with an aliased primary key can be read, updated and deleted by id, and the results key the id by the alias.
+- With `DF_SCRIPTING_DISABLE=all`, SQLite services use database files in the SQLite storage folder only, and connection statements with `ATTACH` or `VACUUM INTO` are refused (503).
+- With `DF_SCRIPTING_DISABLE=all`, PostgreSQL and AlloyDB connection values with characters that separate connection string settings are refused (503), and so are the MySQL driver options `PDO::MYSQL_ATTR_LOCAL_INFILE` and `PDO::MYSQL_ATTR_LOCAL_INFILE_DIRECTORY`.
 
 ## [1.5.2] - 2026-11-18
 ### Changed

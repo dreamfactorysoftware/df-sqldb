@@ -2,6 +2,8 @@
 
 namespace DreamFactory\Core\SqlDb\Services;
 
+use DreamFactory\Core\Utility\ScriptingSetting;
+
 /**
  * Class SqliteDb
  *
@@ -35,10 +37,33 @@ class SqliteDb extends SqlDb
             $statements = [];
         }
 
+        static::checkStatements($statements);
         array_unshift($statements, 'PRAGMA foreign_keys=1');
         foreach ($statements as $statement) {
             if (!empty($statement) && is_string($statement) && trim($statement) !== '') {
                 $this->dbConn->statement($statement);
+            }
+        }
+    }
+
+    /**
+     * Refuses connection statements that attach another database file or write a copy of the database
+     * (ATTACH, VACUUM INTO) while all scripting is disabled for this instance.
+     *
+     * @param mixed $statements
+     *
+     * @throws \DreamFactory\Core\Exceptions\ServiceUnavailableException
+     */
+    public static function checkStatements($statements)
+    {
+        if (!ScriptingSetting::allDisabled()) {
+            return;
+        }
+        foreach ((array)$statements as $statement) {
+            if (is_string($statement) &&
+                (preg_match('/\bATTACH\b/i', $statement) || preg_match('/\bVACUUM\b.*\bINTO\b/is', $statement))
+            ) {
+                ScriptingSetting::check('A SQLite statement that attaches or copies a database file (ATTACH, VACUUM INTO)');
             }
         }
     }

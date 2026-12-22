@@ -5,6 +5,7 @@ namespace DreamFactory\Core\SqlDb\Services;
 use DreamFactory\Core\Database\Services\BaseDbService;
 use DreamFactory\Core\SqlDb\Resources\Table;
 use DreamFactory\Core\Utility\ResourcesWrapper;
+use DreamFactory\Core\Utility\ScriptingSetting;
 use Illuminate\Database\DatabaseManager;
 use DbSchemaExtensions;
 
@@ -15,6 +16,11 @@ use DbSchemaExtensions;
  */
 class SqlDb extends BaseDbService
 {
+    /**
+     * Drivers that connect with the PDO MySQL driver.
+     */
+    const MYSQL_DRIVERS = ['mysql', 'mariadb', 'memsql', 'singlestore'];
+
     /**
      * Create a new SqlDbSvc
      *
@@ -90,15 +96,68 @@ class SqlDb extends BaseDbService
         } else {
             foreach ($options as $key => $value) {
                 // Convert key and value constants like PDO::XXX
-                if (is_string($key) && defined($key)) {
-                    $key = constant($key);
-                }
-                if (is_string($value) && defined($value)) {
-                    $value = constant($value);
-                }
+                $key = static::optionConstant($key);
+                $value = static::optionConstant($value);
                 $config['options'][$key] = $value;
             }
+            static::checkOptions($config['driver'] ?? null, $config['options'] ?? []);
         }
+    }
+
+    /**
+     * While all scripting is disabled for this instance, refuses the PDO MySQL options that let the database server
+     * read files of this instance with LOAD DATA LOCAL (PDO::MYSQL_ATTR_LOCAL_INFILE,
+     * PDO::MYSQL_ATTR_LOCAL_INFILE_DIRECTORY).
+     *
+     * @param string|null $driver  Driver of the service
+     * @param mixed       $options Driver options; keys and values as configured or as constant values
+     *
+     * @throws \DreamFactory\Core\Exceptions\ServiceUnavailableException
+     */
+    public static function checkOptions($driver, $options)
+    {
+        if (!is_array($options) || !in_array($driver, static::MYSQL_DRIVERS, true) || !ScriptingSetting::allDisabled()) {
+            return;
+        }
+
+        $names = [];
+        foreach (['LOCAL_INFILE', 'LOCAL_INFILE_DIRECTORY'] as $attribute) {
+            // Pdo\Mysql::ATTR_* since PHP 8.4, PDO::MYSQL_ATTR_* before
+            foreach (['Pdo\\Mysql::ATTR_' . $attribute, 'PDO::MYSQL_ATTR_' . $attribute] as $constant) {
+                if (defined($constant)) {
+                    $names[constant($constant)] = 'PDO::MYSQL_ATTR_' . $attribute;
+                    break;
+                }
+            }
+        }
+        foreach ($options as $key => $value) {
+            $key = static::optionConstant($key);
+            $value = static::optionConstant($value);
+            if (is_numeric($key) && isset($names[(int)$key]) && !empty($value)) {
+                ScriptingSetting::check('The driver option ' . $names[(int)$key], 'Remove it from the driver options.');
+            }
+        }
+    }
+
+    /**
+     * Value of a driver option given as a constant name, e.g. "PDO::MYSQL_ATTR_SSL_CA"; other values as they are.
+     * PDO::MYSQL_ATTR_* names resolve through Pdo\Mysql::ATTR_* where that class exists (PHP 8.4 and later).
+     *
+     * @param mixed $name
+     *
+     * @return mixed
+     */
+    protected static function optionConstant($name)
+    {
+        if (!is_string($name)) {
+            return $name;
+        }
+        if (preg_match('/^\\\\?PDO::MYSQL_ATTR_(\w+)$/', $name, $match) &&
+            defined($current = 'Pdo\\Mysql::ATTR_' . $match[1])) {
+            return constant($current);
+        }
+
+        return defined($name) ? constant($name) : $name;
     }
 
     protected function initializeConnection()
