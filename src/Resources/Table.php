@@ -18,6 +18,7 @@ use DreamFactory\Core\Exceptions\BatchException;
 use DreamFactory\Core\Exceptions\InternalServerErrorException;
 use DreamFactory\Core\Exceptions\NotFoundException;
 use DreamFactory\Core\Exceptions\RestException;
+use DreamFactory\Core\SqlDb\Components\LookupValue;
 use DreamFactory\Core\Utility\Session;
 use DreamFactory\Core\Enums\Verbs;
 use Illuminate\Database\Query\Builder;
@@ -35,6 +36,11 @@ class Table extends BaseDbTableResource
     //*************************************************************************
 
     /**
+     * Updates and deletes by filter apply to the records that the filter selects.
+     */
+    const FILTER_CONDITION_REQUIRED = "The filter must contain a condition, e.g. name = 'x'.";
+
+    /**
      * @var null | bool
      */
     protected $transaction = null;
@@ -49,6 +55,7 @@ class Table extends BaseDbTableResource
     public function updateRecordsByFilter($table, $record, $filter = null, $params = [], $extras = [])
     {
         $record = static::validateAsArray($record, null, false, 'There are no fields in the record.');
+        static::checkQueryOptions($extras);
 
         $idFields = array_get($extras, ApiOptions::ID_FIELD);
         $idTypes = array_get($extras, ApiOptions::ID_TYPE);
@@ -68,7 +75,9 @@ class Table extends BaseDbTableResource
 
             // build filter string if necessary, add server-side filters if necessary
             $builder = $this->parent->getConnection()->table($tableSchema->internalName);
-            $this->convertFilterToNative($builder, $filter, $params, $ssFilters, $fieldsInfo);
+            if (!$this->convertFilterToNative($builder, $filter, $params, $ssFilters, $fieldsInfo)) {
+                throw new BadRequestException(static::FILTER_CONDITION_REQUIRED);
+            }
 
             if (!empty($parsed)) {
                 $builder->update($parsed);
@@ -118,9 +127,10 @@ class Table extends BaseDbTableResource
             // build filter string if necessary, add server-side filters if necessary
             $builder = $this->parent->getConnection()->table($tableSchema->internalName);
             $ssFilters = array_get($extras, 'ss_filters');
-            $serverFilter = $this->buildQueryStringFromData($ssFilters);
+            $serverValues = [];
+            $serverFilter = $this->buildQueryStringFromData($ssFilters, $serverValues);
             if (!empty($serverFilter)) {
-                $this->applyFilterGroup($builder, $serverFilter, [], $this->tableFieldsInfo);
+                $this->applyFilterGroup($builder, $serverFilter, $serverValues, $this->tableFieldsInfo);
                 $builder->delete();
             } else {
                 $builder->truncate();
@@ -142,6 +152,7 @@ class Table extends BaseDbTableResource
         if (empty($filter)) {
             throw new BadRequestException("Filter for delete request can not be empty.");
         }
+        static::checkQueryOptions($extras);
 
         $idFields = array_get($extras, ApiOptions::ID_FIELD);
         $idTypes = array_get($extras, ApiOptions::ID_TYPE);
@@ -157,7 +168,9 @@ class Table extends BaseDbTableResource
 
             // build filter string if necessary, add server-side filters if necessary
             $builder = $this->parent->getConnection()->table($tableSchema->internalName);
-            $this->convertFilterToNative($builder, $filter, $params, $ssFilters, $fieldsInfo);
+            if (!$this->convertFilterToNative($builder, $filter, $params, $ssFilters, $fieldsInfo)) {
+                throw new BadRequestException(static::FILTER_CONDITION_REQUIRED);
+            }
 
             $results = $this->runQuery($table, $builder, $extras);
 
@@ -217,6 +230,7 @@ class Table extends BaseDbTableResource
      */
     protected function runQuery($table, Builder $builder, $extras)
     {
+        static::checkQueryOptions($extras);
         $schema = $this->parent->getTableSchema($table);
         if (!$schema) {
             throw new NotFoundException("Table '$table' does not exist in the database.");
@@ -250,7 +264,7 @@ class Table extends BaseDbTableResource
         $builder->select($select);
 
         // apply the rest of the parameters
-        $order = trim(array_get($extras, ApiOptions::ORDER));
+        $order = trim((string)array_get($extras, ApiOptions::ORDER));
         if (!empty($order)) {
             if (false !== strpos($order, ';')) {
                 throw new BadRequestException('Invalid order by clause in request.');
@@ -293,7 +307,7 @@ class Table extends BaseDbTableResource
                 }
             }
         }
-        $group = trim(array_get($extras, ApiOptions::GROUP));
+        $group = trim((string)array_get($extras, ApiOptions::GROUP));
         if (!empty($group)) {
             $group = static::fieldsToArray($group);
             $groups = $this->parseGroupBy($schema, $group);
@@ -352,6 +366,54 @@ class Table extends BaseDbTableResource
     }
 
     /**
+     * Check the form of the fields, order and group options before a request
+     * reads or changes records.
+     *
+     * @param array|null $extras
+     *
+     * @throws BadRequestException
+     */
+    protected static function checkQueryOptions($extras)
+    {
+        if (!static::isNameList(array_get($extras, ApiOptions::FIELDS))) {
+            throw new BadRequestException('The fields must be a list of field names, e.g. id,name.');
+        }
+        $order = array_get($extras, ApiOptions::ORDER);
+        if (!empty($order) && !is_string($order)) {
+            throw new BadRequestException('The order must be a string, e.g. name desc.');
+        }
+        $group = array_get($extras, ApiOptions::GROUP);
+        if (!empty($group) && !is_string($group)) {
+            throw new BadRequestException('The group must be a string, e.g. name.');
+        }
+    }
+
+    /**
+     * True when the value is empty, a string such as "id,name", or an array of
+     * strings such as ["id", "name"].
+     *
+     * @param mixed $names
+     *
+     * @return bool
+     */
+    protected static function isNameList($names)
+    {
+        if (empty($names) || is_string($names)) {
+            return true;
+        }
+        if (!is_array($names)) {
+            return false;
+        }
+        foreach ($names as $name) {
+            if (!is_string($name)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * @param TableSchema $schema
      * @param Builder     $builder
      * @param array       $extras
@@ -389,6 +451,7 @@ class Table extends BaseDbTableResource
      * @param array                              $ss_filters   Server-side filters to apply
      * @param array                              $avail_fields All available fields for the table
      *
+     * @return bool True when the filter added a condition, after its lookups are resolved
      * @throws \DreamFactory\Core\Exceptions\BadRequestException
      * @throws \DreamFactory\Core\Exceptions\InternalServerErrorException
      */
@@ -399,9 +462,13 @@ class Table extends BaseDbTableResource
         $ss_filters = [],
         $avail_fields = []
     ) {
+        if (!empty($filter) && !is_string($filter)) {
+            // only a filter string can be parsed into a condition
+            throw new BadRequestException("The filter must be a string, e.g. name = 'x'.");
+        }
+
         // interpret any parameter values as lookups
         $params = (is_array($params) ? static::interpretRecordValues($params) : []);
-        $serverFilter = $this->buildQueryStringFromData($ss_filters);
 
         // Apply the client filter and the role (server-side) filter as two
         // separate builder groups, never as one concatenated string. The query
@@ -410,14 +477,17 @@ class Table extends BaseDbTableResource
         // so string role filters keep their quoting. Each group's emitted SQL
         // must also have balanced parentheses (see applyFilterGroup).
         $clientFilter = is_string($filter) ? $filter : '';
+        $hasCondition = false;
 
         if ('' !== trim($clientFilter)) {
-            $this->applyFilterGroup($builder, $clientFilter, $params, $avail_fields);
+            Session::replaceLookups($clientFilter);
+            $hasCondition = $this->applyFilterGroup($builder, $clientFilter, $params, $avail_fields);
         }
 
-        if (!empty($serverFilter)) {
-            $this->applyFilterGroup($builder, $serverFilter, $params, $avail_fields);
-        }
+        // The request's params are used only for the client filter.
+        $this->applyServerFilterGroup($builder, $ss_filters, $avail_fields);
+
+        return $hasCondition;
     }
 
     /**
@@ -425,19 +495,21 @@ class Table extends BaseDbTableResource
      * group. The closure makes the query builder wrap the group in parentheses, so
      * the group's internal structure (its ANDs and ORs) cannot merge with any other
      * group's. Values are bound as parameters by parseFilterString(), which keeps
-     * string values correctly quoted.
+     * string values correctly quoted. Lookups are resolved before this point: in
+     * the client filter as a whole, in the role filter per value (see
+     * buildQueryStringFromData()).
      *
      * @param \Illuminate\Database\Query\Builder $builder
      * @param string                             $filter
      * @param array                              $in_params
      * @param array                              $avail_fields
      *
+     * @return bool True when the filter added a condition
      * @throws \DreamFactory\Core\Exceptions\BadRequestException
      * @throws \Exception
      */
     protected function applyFilterGroup(Builder $builder, $filter, array $in_params, $avail_fields)
     {
-        Session::replaceLookups($filter);
         $outParams = [];
         $filterString = $this->parseFilterString($filter, $outParams, $avail_fields, $in_params);
         if (!empty($filterString)) {
@@ -452,7 +524,11 @@ class Table extends BaseDbTableResource
             $builder->where(function ($query) use ($filterString, $outParams) {
                 $query->whereRaw($filterString, $outParams);
             });
+
+            return true;
         }
+
+        return false;
     }
 
     /**
@@ -462,15 +538,17 @@ class Table extends BaseDbTableResource
      *
      * @param \Illuminate\Database\Query\Builder $builder
      * @param array|null                         $ss_filters
+     * @param array|null                         $avail_fields Defaults to the fields of the current transaction
      *
      * @throws \DreamFactory\Core\Exceptions\BadRequestException
      * @throws \Exception
      */
-    protected function applyServerFilterGroup(Builder $builder, $ss_filters)
+    protected function applyServerFilterGroup(Builder $builder, $ss_filters, $avail_fields = null)
     {
-        $serverFilter = $this->buildQueryStringFromData($ss_filters);
+        $values = [];
+        $serverFilter = $this->buildQueryStringFromData($ss_filters, $values);
         if (!empty($serverFilter)) {
-            $this->applyFilterGroup($builder, $serverFilter, [], $this->tableFieldsInfo);
+            $this->applyFilterGroup($builder, $serverFilter, $values, $avail_fields ?? $this->tableFieldsInfo);
         }
     }
 
@@ -500,12 +578,26 @@ class Table extends BaseDbTableResource
     }
 
     /**
-     * @param       $filter_info
+     * Build the role (server-side) filter text from its configured conditions,
+     * e.g. "(owner_id = :_ssf0) AND (status = 'open')".
+     *
+     * A condition value that uses a session lookup ({user.*}, {role.*}, {app.*},
+     * {session.*} or {df.*}) is resolved on its own and added to $values under a
+     * generated name (:_ssf0, :_ssf1, ...) that stands for it in the text, so it
+     * is always compared as one value, as resolved. In IN and NOT IN lists each
+     * item is its own value. With CONTAINS, STARTS WITH, ENDS WITH and LIKE, the
+     * text from a session lookup is matched as written: wildcard characters in it
+     * match only themselves. Lookups defined by an administrator under Lookups are
+     * put into the configured text, so such a lookup can also hold a list of
+     * values, e.g. "region IN ({allowed_regions})".
+     *
+     * @param array|null $filter_info
+     * @param LookupValue[] $values Resolved lookup values, keyed by their generated names
      *
      * @return null|string
      * @throws \DreamFactory\Core\Exceptions\InternalServerErrorException
      */
-    protected function buildQueryStringFromData($filter_info)
+    protected function buildQueryStringFromData($filter_info, array &$values = [])
     {
         $filters = array_get($filter_info, 'filters');
         if (empty($filters)) {
@@ -525,16 +617,198 @@ class Table extends BaseDbTableResource
                 // log and bail
                 throw new InternalServerErrorException('Invalid server-side filter configuration detected.');
             }
+            if (!static::usesSessionLookup($name)) {
+                Session::replaceLookups($name);
+            }
 
             if (DbComparisonOperators::requiresNoValue($op)) {
                 $sql .= "($name $op)";
             } else {
                 $value = array_get($filter, 'value');
+                if (static::usesSessionLookup($value)) {
+                    $value = $this->addLookupValues($op, $value, $values);
+                } else {
+                    Session::replaceLookups($value);
+                }
                 $sql .= "($name $op $value)";
             }
         }
 
         return $sql;
+    }
+
+    /**
+     * Resolve the lookups in one configured role filter value and add the result
+     * to $values (see buildQueryStringFromData()). Returns the generated name that
+     * stands for the value or, for IN and NOT IN, a list of them, e.g. "(:_ssf0,5)".
+     * One pair of quotes around the configured value (or list item) is removed,
+     * as for other filter values.
+     *
+     * @param string $op     CONTAINS, STARTS WITH and ENDS WITH become LIKE, with
+     *                       the wildcards added to the resolved value
+     * @param string $value
+     * @param array  $values
+     *
+     * @return string
+     */
+    protected function addLookupValues(&$op, $value, array &$values)
+    {
+        $add = function ($resolved, $escape = null) use (&$values) {
+            $name = ':_ssf' . count($values);
+            $values[$name] = new LookupValue($resolved, $escape);
+
+            return $name;
+        };
+
+        if (DbComparisonOperators::requiresValueList($op)) {
+            $list = trim($value);
+            if ((0 === strpos($list, '(')) && (')' === substr($list, -1))) {
+                $list = substr($list, 1, -1);
+            }
+            $items = [];
+            foreach (explode(',', $list) as $item) {
+                $item = trim($item);
+                if (static::usesSessionLookup($item)) {
+                    $item = static::unquote($item);
+                    Session::replaceLookups($item);
+                    $items[] = $add($item);
+                } else {
+                    Session::replaceLookups($item);
+                    $items[] = $item;
+                }
+            }
+
+            return '(' . implode(',', $items) . ')';
+        }
+
+        $escape = null;
+        switch ($op) {
+            case DbComparisonOperators::CONTAINS:
+            case DbComparisonOperators::STARTS_WITH:
+            case DbComparisonOperators::ENDS_WITH:
+                // the wildcards go around the value as configured
+                $value = $this->resolveLikeText(trim($value), $escape);
+                static::modifyValueByOperator($op, $value);
+                $op = DbComparisonOperators::LIKE;
+                break;
+            case DbComparisonOperators::LIKE:
+                $value = $this->resolveLikeText(static::unquote($value), $escape);
+                break;
+            default:
+                $value = static::unquote($value);
+                Session::replaceLookups($value);
+                break;
+        }
+
+        return $add($value, $escape);
+    }
+
+    /**
+     * Resolve the lookups in a role filter value that is used in a LIKE pattern.
+     * Text from a session lookup is matched as written: when it holds a character
+     * that LIKE reads as a wildcard (see getLikeWildcards()), each such character
+     * gets the escape character "!" in front of it, "!" in the rest of the value
+     * is doubled, and $escape is set to "!". Otherwise the value is unchanged and
+     * $escape is null.
+     *
+     * @param string      $template
+     * @param string|null $escape
+     *
+     * @return string
+     */
+    protected function resolveLikeText($template, &$escape)
+    {
+        $escape = null;
+        $wildcards = $this->getLikeWildcards();
+        // the odd entries are the lookups, found with the pattern of Session::replaceLookups()
+        $parts = preg_split('/({\w+[\(|\w|\.\-|\)]*})/', (string)$template, -1, PREG_SPLIT_DELIM_CAPTURE);
+        $fromSession = [];
+        foreach ($parts as $index => $part) {
+            $fromSession[$index] = (1 === $index % 2) && static::usesSessionLookup($part);
+            Session::replaceLookups($part);
+            $parts[$index] = (string)$part;
+            if ($fromSession[$index] && ('' !== $wildcards) && (false !== strpbrk($parts[$index], $wildcards))) {
+                $escape = '!';
+            }
+        }
+
+        if (isset($escape)) {
+            $literal = [$escape => $escape . $escape];
+            foreach (str_split($wildcards) as $wildcard) {
+                $literal[$wildcard] = $escape . $wildcard;
+            }
+            foreach ($parts as $index => $part) {
+                $parts[$index] = strtr($part, $fromSession[$index] ? $literal : [$escape => $escape . $escape]);
+            }
+        }
+
+        return implode('', $parts);
+    }
+
+    /**
+     * The characters that LIKE patterns of this database read as wildcards. An
+     * empty string uses session lookup text in LIKE patterns as resolved, with no
+     * ESCAPE clause, for databases whose LIKE takes none.
+     *
+     * @return string
+     */
+    protected function getLikeWildcards()
+    {
+        // SQL Server and SQL Anywhere also read "[" as the start of a set of characters
+        $driver = $this->parent->getConnection()->getDriverName();
+
+        return in_array($driver, ['sqlsrv', 'sqlanywhere'], true) ? '%_[' : '%_';
+    }
+
+    /**
+     * Remove one pair of matching quotes around the text, as parseFilterValue()
+     * does for filter values.
+     *
+     * @param string $text
+     *
+     * @return string
+     */
+    protected static function unquote($text)
+    {
+        $text = trim((string)$text);
+        if ((0 === strcmp("'" . trim($text, "'") . "'", $text)) ||
+            (0 === strcmp('"' . trim($text, '"') . '"', $text))
+        ) {
+            return substr($text, 1, -1);
+        }
+
+        return $text;
+    }
+
+    /**
+     * True when the text uses a lookup that is filled in from the session:
+     * {user.*} (the user's own profile, e.g. {user.email}), {role.*}, {app.*},
+     * {session.*} or {df.*}. Lookups defined under Lookups have other names.
+     *
+     * @param mixed $text
+     *
+     * @return bool
+     */
+    protected static function usesSessionLookup($text)
+    {
+        // the lookup pattern of Session::replaceLookups()
+        if (!is_string($text) || !preg_match_all('/{\w+[\(|\w|\.\-|\)]*}/', $text, $targets)) {
+            return false;
+        }
+
+        foreach ($targets[0] as $target) {
+            // the lookup is the last word, after any modifiers, e.g. {lower(user.email)}
+            if (preg_match_all('/[\w|\.]+/', $target, $words)) {
+                $lookup = end($words[0]);
+                if ((false !== $pos = strpos($lookup, '.')) &&
+                    in_array(substr($lookup, 0, $pos), ['user', 'role', 'app', 'session', 'df'], true)
+                ) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -717,6 +991,13 @@ class Table extends BaseDbTableResource
                 $value = $in_params[$value];
                 $fromParams = true;
             }
+        }
+
+        if ($value instanceof LookupValue) {
+            // a role filter value resolved from a session lookup is bound as resolved
+            $out_params[] = $this->parent->getSchema()->typecastToNative($value->value, $info);
+
+            return isset($value->escape) ? "? ESCAPE '{$value->escape}'" : '?';
         }
 
         // remove quoting on strings if used, i.e. 1.x required them
@@ -908,6 +1189,9 @@ class Table extends BaseDbTableResource
         if (empty($fields)) {
             // minimally return the id fields
             $fields = array_get($extras, ApiOptions::ID_FIELD);
+            if (!static::isNameList($fields)) {
+                throw new BadRequestException('Invalid id field.');
+            }
             if (empty($fields)) {
                 $fields = $schema->getPrimaryKey();
                 // if still nothing, return everything
@@ -1050,6 +1334,15 @@ class Table extends BaseDbTableResource
     protected function getIdsInfo($table, $fields_info = null, &$requested_fields = null, $requested_types = null)
     {
         $idsInfo = [];
+        if (!empty($requested_fields)) {
+            if (false === $requested_fields = static::validateAsArray($requested_fields, ',')) {
+                throw new BadRequestException('Invalid id field.');
+            }
+            // leave out empty entries, e.g. in "id,"
+            $requested_fields = array_values(array_filter($requested_fields, function ($field) {
+                return ('' !== $field) && (null !== $field);
+            }));
+        }
         if (empty($requested_fields)) {
             $requested_fields = [];
             /** @type ColumnSchema[] $idsInfo */
@@ -1058,14 +1351,19 @@ class Table extends BaseDbTableResource
                 $requested_fields[] = $info->getName(true);
             }
         } else {
-            if (false !== $requested_fields = static::validateAsArray($requested_fields, ',')) {
-                foreach ($requested_fields as $field) {
-                    $ndx = strtolower($field);
-                    if (isset($fields_info[$ndx])) {
-                        $idsInfo[] = $fields_info[$ndx];
-                    }
+            foreach ($requested_fields as $field) {
+                // the field names of the table's records, i.e. aliases where set
+                if (!is_scalar($field) || !isset($fields_info[$ndx = strtolower($field)])) {
+                    throw new BadRequestException(
+                        'Invalid id field' . (is_scalar($field) ? " '$field'." : '.')
+                    );
                 }
+                $idsInfo[] = $fields_info[$ndx];
             }
+            // the names as the table's records give them
+            $requested_fields = array_map(function ($info) {
+                return $info->getName(true);
+            }, $idsInfo);
         }
 
         return $idsInfo;
@@ -1116,6 +1414,7 @@ class Table extends BaseDbTableResource
         $continue = false,
         $single = false
     ) {
+        static::checkQueryOptions($extras);
         $dbConn = $this->parent->getConnection();
         if ($rollback) {
             // sql transaction really only for rollback scenario, not batching
@@ -1141,17 +1440,23 @@ class Table extends BaseDbTableResource
         $context = ($rollback || $continue) ? new RelationTransactionContext($rollback, $continue) : null;
 
         $builder = $dbConn->table($this->transactionTableSchema->internalName);
+        // the id keyed by the records' field names (aliases where set) and by column names
         $match = [];
+        $matchColumns = [];
         if (!is_null($id)) {
             if (is_array($id)) {
                 $match = $id;
-                foreach ($idFields as $name) {
-                    $builder->where($name, array_get($id, $name));
+                foreach ($this->tableIdsInfo as $info) {
+                    $matchColumns[$info->name] = array_get($id, $info->getName(true));
                 }
             } else {
                 $name = array_get($idFields, 0);
                 $match[$name] = $id;
-                $builder->where($name, $id);
+                $info = array_get($this->tableIdsInfo, 0);
+                $matchColumns[$info ? $info->name : $name] = $id;
+            }
+            foreach ($matchColumns as $column => $value) {
+                $builder->where($column, $value);
             }
         }
 
@@ -1227,11 +1532,11 @@ class Table extends BaseDbTableResource
                 $parsed = $this->parseRecord($record, $this->tableFieldsInfo, $ssFilters, true);
                 if (!empty($parsed)) {
                     if (!empty($match) && $this->parent->upsertAllowed() && !$builder->exists()) {
-                        if (!$builder->insert(array_merge($match, $parsed))) {
+                        if (!$builder->insert(array_merge($matchColumns, $parsed))) {
                             throw new InternalServerErrorException("Record upsert failed.");
                         }
                     } else {
-                        $parsed = array_except($parsed, array_keys($match));
+                        $parsed = array_except($parsed, array_keys($matchColumns));
                         $rows = $builder->update($parsed);
                         if (0 >= $rows) {
                             // could have just not updated anything, or could be bad id
@@ -1269,7 +1574,7 @@ class Table extends BaseDbTableResource
 
                 $idName =
                     (isset($this->tableIdsInfo, $this->tableIdsInfo[0], $this->tableIdsInfo[0]->name))
-                        ? $this->tableIdsInfo[0]->name : null;
+                        ? $this->tableIdsInfo[0]->getName(true) : null;
                 $out = (is_array($id)) ? $id : [$idName => $id];
 
                 // add via record, so batch processing can retrieve extras
@@ -1306,7 +1611,7 @@ class Table extends BaseDbTableResource
                 if (empty($out)) {
                     $idName =
                         (isset($this->tableIdsInfo, $this->tableIdsInfo[0], $this->tableIdsInfo[0]->name))
-                            ? $this->tableIdsInfo[0]->name : null;
+                            ? $this->tableIdsInfo[0]->getName(true) : null;
                     $out = (is_array($id)) ? $id : [$idName => $id];
                 }
                 break;
